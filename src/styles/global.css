@@ -103,8 +103,12 @@ hr {
 }
 
 .intro p {
-  font-size: 1.125rem;
+  font-size: 1rem;
   color: var(--color-text);
+}
+
+.intro p + p {
+  margin-top: 1rem;
 }
 
 .social-links {
@@ -178,9 +182,5 @@ section {
 
   h1 {
     font-size: 1.375rem;
-  }
-
-  .intro p {
-    font-size: 1rem;
   }
 }
