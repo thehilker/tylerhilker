@@ -1,0 +1,176 @@
+---
+// Faint contour-line background. Terrain is generated from a random seed that
+// lasts for one visit: it holds while moving between pages, and changes on
+// reload or a new tab.
+---
+
+<canvas id="topography" aria-hidden="true"></canvas>
+
+<style>
+  canvas {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+    height: 100lvh; /* avoids redraws when mobile browser bars collapse */
+    z-index: -1;
+    pointer-events: none;
+  }
+
+  @media print {
+    canvas {
+      display: none;
+    }
+  }
+</style>
+
+<script>
+  const FEATURE_SIZE = 420; // px; larger = broader hills
+  const INTERVAL = 0.075; // elevation between lines; larger = fewer lines
+  const INDEX_EVERY = 5; // every nth line is slightly stronger
+  const CELL = 8; // px; sampling resolution
+
+  function visitSeed(): number {
+    const fresh = Math.floor(Math.random() * 2 ** 32);
+    try {
+      const [nav] = performance.getEntriesByType('navigation') as PerformanceNavigationTiming[];
+      const saved = sessionStorage.getItem('topography-seed');
+      if (saved !== null && nav?.type !== 'reload') return Number(saved);
+      sessionStorage.setItem('topography-seed', String(fresh));
+    } catch {
+      // Storage blocked: fall back to a new map per page.
+    }
+    return fresh;
+  }
+
+  // Seeded 2D gradient noise.
+  function createNoise(seed: number) {
+    let s = seed;
+    const random = () => {
+      s = (s + 0x6d2b79f5) | 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+    };
+
+    const perm = Array.from({ length: 256 }, (_, i) => i);
+    for (let i = 255; i > 0; i--) {
+      const j = Math.floor(random() * (i + 1));
+      [perm[i], perm[j]] = [perm[j], perm[i]];
+    }
+    const angles = perm.map(() => random() * Math.PI * 2);
+    const gx = angles.map(Math.cos);
+    const gy = angles.map(Math.sin);
+
+    const fade = (t: number) => t * t * t * (t * (t * 6 - 15) + 10);
+    const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+
+    return (x: number, y: number) => {
+      const xi = Math.floor(x);
+      const yi = Math.floor(y);
+      const xf = x - xi;
+      const yf = y - yi;
+      const dot = (cx: number, cy: number) => {
+        const g = perm[(perm[(xi + cx) & 255] + yi + cy) & 255];
+        return gx[g] * (xf - cx) + gy[g] * (yf - cy);
+      };
+      const u = fade(xf);
+      return lerp(lerp(dot(0, 0), dot(1, 0), u), lerp(dot(0, 1), dot(1, 1), u), fade(yf));
+    };
+  }
+
+  const canvas = document.querySelector<HTMLCanvasElement>('#topography')!;
+  const ctx = canvas.getContext('2d');
+  const noise = createNoise(visitSeed());
+
+  function elevation(px: number, py: number): number {
+    const x = px / FEATURE_SIZE;
+    const y = py / FEATURE_SIZE;
+    // Bend the coordinates so hills become irregular ridges, not round blobs.
+    const wx = x + 0.35 * noise(x + 40.3, y + 17.7);
+    const wy = y + 0.35 * noise(x + 91.1, y + 63.9);
+    return noise(wx, wy) + 0.3 * noise(wx * 2.1 + 11.5, wy * 2.1 + 29.2);
+  }
+
+  function draw() {
+    if (!ctx) return;
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    if (!width || !height) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    ctx.scale(dpr, dpr);
+
+    const cols = Math.ceil(width / CELL) + 1;
+    const rows = Math.ceil(height / CELL) + 1;
+    const grid = new Float32Array(cols * rows);
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) grid[r * cols + c] = elevation(c * CELL, r * CELL);
+    }
+
+    const minor = new Path2D();
+    const major = new Path2D();
+
+    // Marching squares: find where each elevation crosses each cell's edges.
+    for (let r = 0; r < rows - 1; r++) {
+      for (let c = 0; c < cols - 1; c++) {
+        const tl = grid[r * cols + c];
+        const tr = grid[r * cols + c + 1];
+        const bl = grid[(r + 1) * cols + c];
+        const br = grid[(r + 1) * cols + c + 1];
+        const first = Math.ceil(Math.min(tl, tr, bl, br) / INTERVAL);
+        const last = Math.floor(Math.max(tl, tr, bl, br) / INTERVAL);
+
+        for (let n = first; n <= last; n++) {
+          const level = n * INTERVAL;
+          const cross = (a: number, b: number) => ((level - a) / (b - a)) * CELL;
+          const x = c * CELL;
+          const y = r * CELL;
+          const points: [number, number][] = [];
+          if (tl > level !== tr > level) points.push([x + cross(tl, tr), y]);
+          if (tr > level !== br > level) points.push([x + CELL, y + cross(tr, br)]);
+          if (bl > level !== br > level) points.push([x + cross(bl, br), y + CELL]);
+          if (tl > level !== bl > level) points.push([x, y + cross(tl, bl)]);
+
+          // Four crossings is a saddle; the center decides which pairs connect.
+          if (points.length === 4 && (tl + tr + bl + br) / 4 > level !== tl > level) {
+            points.unshift(points.pop()!);
+          }
+
+          const path = n % INDEX_EVERY === 0 ? major : minor;
+          for (let i = 0; i + 1 < points.length; i += 2) {
+            path.moveTo(...points[i]);
+            path.lineTo(...points[i + 1]);
+          }
+        }
+      }
+    }
+
+    const styles = getComputedStyle(document.documentElement);
+    ctx.lineWidth = 1;
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = styles.getPropertyValue('--color-contour').trim();
+    ctx.stroke(minor);
+    ctx.strokeStyle = styles.getPropertyValue('--color-contour-index').trim();
+    ctx.stroke(major);
+  }
+
+  draw();
+
+  let frame = 0;
+  const redraw = () => {
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(draw);
+  };
+  let size = `${canvas.clientWidth}x${canvas.clientHeight}`;
+  window.addEventListener('resize', () => {
+    const next = `${canvas.clientWidth}x${canvas.clientHeight}`;
+    if (next === size) return;
+    size = next;
+    redraw();
+  });
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', redraw);
+</script>

@@ -1,4 +1,6 @@
 ---
+import Topography from '../components/Topography.astro';
+
 interface Props {
   title: string;
   description?: string;
@@ -31,6 +33,7 @@ const { title, description = "Tyler Hilker - VP of Strategy at Crema" } = Astro.
     <title>{title}</title>
   </head>
   <body>
+    <Topography />
     <slot />
   </body>
 </html>
